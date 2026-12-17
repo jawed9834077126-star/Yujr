@@ -1,0 +1,172 @@
+name: SA Calculator Core Android Build
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      source_archive:
+        description: Repository-relative path to the core calculator ZIP
+        required: false
+        default: SA-Calculator-v2.10.12-CORE-CALCULATOR-CLEAN.zip
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve and safely extract source archive
+        id: source
+        shell: bash
+        env:
+          SOURCE_ARCHIVE_INPUT: ${{ github.event.inputs.source_archive }}
+        run: |
+          set -euo pipefail
+          REPO="$GITHUB_WORKSPACE"
+          ARCHIVE="${SOURCE_ARCHIVE_INPUT:-SA-Calculator-v2.10.12-CORE-CALCULATOR-CLEAN.zip}"
+          [[ "$ARCHIVE" != /* && "$ARCHIVE" != *..* ]]
+          [[ -s "$REPO/$ARCHIVE" ]] || { echo "::error::Missing committed source ZIP: $ARCHIVE"; exit 1; }
+          git ls-files --error-unmatch -- "$ARCHIVE" >/dev/null
+          unzip -tq "$REPO/$ARCHIVE"
+          DEST="$RUNNER_TEMP/sa-calculator-source"
+          rm -rf "$DEST" && mkdir -p "$DEST"
+          python3 - "$REPO/$ARCHIVE" "$DEST" <<'PY'
+          import pathlib, sys, zipfile
+          archive, dest = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]).resolve()
+          with zipfile.ZipFile(archive) as zf:
+              for item in zf.infolist():
+                  name = item.filename.replace('\\', '/')
+                  target = (dest / name).resolve()
+                  if target != dest and dest not in target.parents:
+                      raise SystemExit(f'Unsafe ZIP path: {name}')
+                  if item.is_dir() or name.endswith('/'):
+                      target.mkdir(parents=True, exist_ok=True)
+                      continue
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  with zf.open(item) as src, target.open('wb') as out:
+                      while chunk := src.read(1024 * 1024):
+                          out.write(chunk)
+          roots = [p.parent for p in dest.rglob('CMakeLists.txt')]
+          if len(roots) != 1:
+              raise SystemExit(f'Expected one CMake root, found {len(roots)}')
+          root = roots[0]
+          required = ['src/main.cpp', 'src/core/ExpressionEngine.cpp',
+                      'src/storage/Database.cpp', 'src/ui/MainWindow.cpp']
+          missing = [x for x in required if not (root / x).is_file()]
+          if missing:
+              raise SystemExit(f'Missing core source files: {missing}')
+          forbidden = ['src/tools', 'src/services', 'src/ui/MainWindowScroll.inc',
+                       'src/ui/MainWindowTools.inc', 'src/ui/MainWindowPages.inc']
+          present = [x for x in forbidden if (root / x).exists()]
+          if present:
+              raise SystemExit(f'Removed feature code unexpectedly present: {present}')
+          (dest / 'resolved-root.txt').write_text(str(root), encoding='utf-8')
+          print(f'Validated source root: {root}')
+          PY
+          ROOT="$(cat "$DEST/resolved-root.txt")"
+          echo "SA_SOURCE_ROOT=$ROOT" >> "$GITHUB_ENV"
+          echo "source_root=$ROOT" >> "$GITHUB_OUTPUT"
+
+      - name: Validate removed-feature boundaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$SA_SOURCE_ROOT"
+          python3 -m unittest discover -s tests -p 'test_*.py' -v
+          if grep -RInE 'QScrollArea|QScroller|ScrollGestureRouter|scientificKey|scientificPanel|keypadModeToggle|openNavigationDrawer|navigationDrawer|settingsPage|settingsReset|menuButton|ToolRegistry|ToolCalculations|CurrencyService' src/ui; then
+            echo '::error::A removed UI feature or custom scrolling router remains in active UI sources.'
+            exit 1
+          fi
+          test ! -d src/tools
+          test ! -d src/services
+          test ! -f src/ui/MainWindowScroll.inc
+          echo 'Removed feature source audit: PASS'
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build python3 unzip zip openjdk-17-jdk libgl1-mesa-dev libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xfixes0
+
+      - name: Install Qt desktop kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user --disable-pip-version-check aqtinstall==3.3.0
+          export PATH="$HOME/.local/bin:$PATH"
+          aqt install-qt linux desktop 6.8.3 linux_gcc_64 --outputdir "$RUNNER_TEMP/Qt"
+          QT_DESKTOP="$RUNNER_TEMP/Qt/6.8.3/gcc_64"
+          test -s "$QT_DESKTOP/lib/cmake/Qt6/Qt6Config.cmake"
+          echo "QT_DESKTOP=$QT_DESKTOP" >> "$GITHUB_ENV"
+
+      - name: Build and test Linux Qt application
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$SA_SOURCE_ROOT"
+          cmake -S . -B "$RUNNER_TEMP/build-linux" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_PREFIX_PATH="$QT_DESKTOP"
+          cmake --build "$RUNNER_TEMP/build-linux" --parallel 2
+          ctest --test-dir "$RUNNER_TEMP/build-linux" --output-on-failure
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ''
+
+      - name: Install Android SDK and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          : "${SDK_ROOT:?Android SDK path is unavailable}"
+          sdkmanager --sdk_root="$SDK_ROOT" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          printf '%s\n' "SDK_ROOT=$SDK_ROOT" "ANDROID_HOME=$SDK_ROOT" "ANDROID_SDK_ROOT=$SDK_ROOT" "ANDROID_NDK=$SDK_ROOT/ndk/27.2.12479018" "ANDROID_NDK_ROOT=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Install Qt Android ARM64 kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          aqt install-qt linux android 6.8.3 android_arm64_v8a --outputdir "$RUNNER_TEMP/Qt"
+          QT_ANDROID="$RUNNER_TEMP/Qt/6.8.3/android_arm64_v8a"
+          test -s "$QT_ANDROID/lib/cmake/Qt6/Qt6Config.cmake"
+          test -x "$QT_ANDROID/bin/qt-cmake"
+          echo "QT_ANDROID_ROOT=$QT_ANDROID" >> "$GITHUB_ENV"
+
+      - name: Configure and build Android ARM64 APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$SA_SOURCE_ROOT"
+          unset CC CXX CFLAGS CXXFLAGS CPPFLAGS LDFLAGS CPATH CPLUS_INCLUDE_PATH C_INCLUDE_PATH OBJC_INCLUDE_PATH
+          export ANDROID_HOME="$SDK_ROOT" ANDROID_SDK_ROOT="$SDK_ROOT"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK" ANDROID_NDK_HOME="$ANDROID_NDK"
+          "$QT_ANDROID_ROOT/bin/qt-cmake" -S . -B "$RUNNER_TEMP/build-android" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+            -DCMAKE_PREFIX_PATH="$QT_ANDROID_ROOT" -DQT_HOST_PATH="$QT_DESKTOP" \
+            -DANDROID_SDK_ROOT="$SDK_ROOT" -DANDROID_NDK_ROOT="$ANDROID_NDK" \
+            -DANDROID_NDK="$ANDROID_NDK" -DQT_ANDROID_ABIS=arm64-v8a \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DANDROID_STL=c++_shared
+          cmake --build "$RUNNER_TEMP/build-android" --target apk --parallel 2
+          mkdir -p "$RUNNER_TEMP/dist"
+          find "$RUNNER_TEMP/build-android" -type f -name '*.apk' -exec cp {} "$RUNNER_TEMP/dist/" \;
+          test -n "$(find "$RUNNER_TEMP/dist" -type f -name '*.apk' -print -quit)"
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: SA-Calculator-v2.10.12-Core-Android-ARM64
+          path: ${{ runner.temp }}/dist/*.apk
+          if-no-files-found: error
